@@ -1,0 +1,225 @@
+# Load required packages
+library(ggplot2)
+library(tidyr)
+
+# Input file path (placeholder)
+file_path <- "data/expression_data.txt"
+
+# Read data
+data <- read.table(file_path, header = TRUE, sep = "\t")
+
+# Convert to long format
+data_long <- data %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "group",
+    values_to = "expression"
+  )
+
+# Violin plot
+p <- ggplot(
+  data_long,
+  aes(x = factor(group), y = expression, fill = group)
+) +
+  geom_violin(trim = FALSE, alpha = 0.6) +
+  scale_fill_manual(values = c("blue", "red")) +
+  geom_boxplot(width = 0.1, outlier.shape = NA, color = "black") +
+  stat_summary(fun = median, geom = "point", size = 3) +
+  labs(
+    title = "TfR-1 Expression in Primary vs Metastasis",
+    x = "Group",
+    y = "Expression Level"
+  ) +
+  theme_minimal() +
+  coord_cartesian(ylim = c(0, NA))
+
+# Output plot
+output_pdf <- "results/violin_plot.pdf"
+ggsave(output_pdf, plot = p, width = 8, height = 6)
+
+# ===============================
+# Load libraries for ML analysis
+# ===============================
+library(pROC)
+library(randomForest)
+library(e1071)
+library(xgboost)
+library(dplyr)
+library(gridExtra)
+library(rpart)
+library(gbm)
+library(lightgbm)
+library(class)
+library(nnet)
+library(glmnet)
+library(reshape2)
+library(survival)
+library(survminer)
+
+# Clinical data input (placeholder)
+data <- read.table(
+  "data/clinical_data.txt",
+  header = TRUE,
+  sep = "\t",
+  stringsAsFactors = FALSE
+)
+
+data$metastasis <- as.factor(data$metastasis)
+
+original_TfR-1<- data$TfR-1
+data$TFR-1 <- scale(data$TfR-1)
+
+# Logistic regression
+logistic_model <- glm(
+  metastasis ~ TfR-1+ fustat + futime,
+  data = data,
+  family = binomial
+)
+data$logistic_prob <- predict(logistic_model, type = "response")
+roc_logistic <- roc(data$metastasis, data$logistic_prob)
+logistic_auc <- auc(roc_logistic)
+
+# Random forest
+rf_model <- randomForest(
+  metastasis ~ TfR-1+ fustat + futime,
+  data = data
+)
+data$rf_prob <- predict(rf_model, type = "prob")[, 2]
+roc_rf <- roc(data$metastasis, data$rf_prob)
+rf_auc <- auc(roc_rf)
+
+# SVM
+svm_model <- svm(
+  metastasis ~ TfR-1 + fustat + futime,
+  data = data,
+  probability = TRUE
+)
+data$svm_prob <- attr(
+  predict(svm_model, data, probability = TRUE),
+  "probabilities"
+)[, 2]
+roc_svm <- roc(data$metastasis, data$svm_prob)
+svm_auc <- auc(roc_svm)
+
+# XGBoost
+xmat <- as.matrix(data[, c("TfR-1", "fustat", "futime")])
+dtrain <- xgb.DMatrix(
+  data = xmat,
+  label = as.numeric(data$metastasis) - 1
+)
+xgb_model <- xgboost(
+  data = dtrain,
+  nrounds = 100,
+  objective = "binary:logistic",
+  verbose = 0
+)
+data$xgb_prob <- predict(xgb_model, dtrain)
+roc_xgb <- roc(data$metastasis, data$xgb_prob)
+xgb_auc <- auc(roc_xgb)
+
+# Decision tree
+tree_model <- rpart(
+  metastasis ~ TfR-1 + fustat + futime,
+  data = data,
+  method = "class"
+)
+data$tree_prob <- predict(tree_model, type = "prob")[, 2]
+roc_tree <- roc(data$metastasis, data$tree_prob)
+tree_auc <- auc(roc_tree)
+
+# GBM
+data$metastasis_num <- as.numeric(data$metastasis) - 1
+gbm_model <- gbm(
+  metastasis_num ~ TfR-1 + fustat + futime,
+  data = data,
+  distribution = "bernoulli",
+  n.trees = 100
+)
+data$gbm_prob <- predict(
+  gbm_model,
+  data,
+  n.trees = 100,
+  type = "response"
+)
+roc_gbm <- roc(data$metastasis, data$gbm_prob)
+gbm_auc <- auc(roc_gbm)
+
+# ROC plot
+roc_plot <- ggroc(list(
+  Logistic = roc_logistic,
+  RandomForest = roc_rf,
+  SVM = roc_svm,
+  XGBoost = roc_xgb,
+  DecisionTree = roc_tree,
+  GBM = roc_gbm
+)) +
+  theme_minimal() +
+  labs(
+    title = "ROC Curves",
+    x = "False Positive Rate",
+    y = "True Positive Rate"
+  )
+
+pdf("results/roc_curves.pdf", width = 10, height = 6)
+print(roc_plot)
+dev.off()
+
+# Cutoff calculation
+mean_TFR-1 <- mean(original_TFR-1, na.rm = TRUE)
+sd_TFR-1 <- sd(original_TfR-1, na.rm = TRUE)
+
+best_threshold <- coords(
+  roc_logistic,
+  "best",
+  ret = "threshold"
+)$threshold
+
+original_cutoff <- best_threshold * sd_TfR-1 + mean_TfR-1
+
+data$class <- ifelse(
+  data$logistic_prob > best_threshold,
+  "High",
+  "Low"
+)
+
+# Survival analysis
+surv_obj <- Surv(time = data$futime, event = data$fustat)
+surv_fit <- survfit(surv_obj ~ class, data = data)
+
+surv_plot <- ggsurvplot(
+  surv_fit,
+  data = data,
+  pval = TRUE,
+  risk.table = TRUE
+)
+
+pdf("results/survival_analysis.pdf", width = 10, height = 6)
+print(surv_plot)
+dev.off()
+
+# Metastasis association
+cont_table <- table(data$class, data$metastasis)
+chi_test <- chisq.test(cont_table)
+
+table_df <- as.data.frame(cont_table)
+table_df$Percentage <- round(
+  table_df$Freq / sum(table_df$Freq) * 100,
+  1
+)
+
+heatmap_plot <- ggplot(
+  table_df,
+  aes(x = Var1, y = Var2, fill = Freq)
+) +
+  geom_tile(color = "white") +
+  geom_text(
+    aes(label = paste0(Freq, " (", Percentage, "%)"))
+  ) +
+  theme_minimal() +
+  labs(
+    title = "TFR-1 Expression vs Metastasis"
+  )
+
+pdf("results/metastasis_heatmap.pdf", width = 10, height = 6)
+print(heatmap_plot)
+dev.off()
